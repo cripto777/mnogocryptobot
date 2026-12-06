@@ -434,6 +434,26 @@ async def _exchange(meta: dict, client_id: str, code: str, verifier: str,
     return r.json()
 
 
+async def _client_problem(url: str) -> str:
+    """Проверяет, что Walt знает клиента и принимает redirect_uri.
+
+    Пустая строка — всё в порядке (Walt отдаёт страницу согласия или редирект на
+    неё). Иначе возвращает текст причины: `OAuth client is not registered` и т.п.
+    Без этой проверки человек узнаёт о проблеме уже в браузере.
+    """
+    async with httpx.AsyncClient(timeout=20, follow_redirects=False) as c:
+        r = await c.get(url, headers={"Accept": "text/html"})
+    if r.status_code in (200, 302):
+        return ""
+    text = (r.text or "").strip()
+    low = text.lower()
+    marks = ("not registered", "invalid_client", "unknown client",
+             "invalid redirect", "redirect_uri")
+    if any(m in low for m in marks):
+        return f"HTTP {r.status_code}: {text[:200]}"
+    return ""
+
+
 async def login(print_only: bool = False, paste: bool = False) -> TokenStore:
     mcp_url = CFG.mcp_url or DEFAULT_MCP_URL
     print(f"MCP: {mcp_url}")
@@ -454,6 +474,23 @@ async def login(print_only: bool = False, paste: bool = False) -> TokenStore:
     state = secrets.token_urlsafe(16)
     url = authorize_url(meta, store.client_id, redirect_uri, CFG.oauth_scopes,
                         state, challenge)
+
+    # В WALT_CLIENT_ID может лежать не OAuth-клиент Walt, а Telegram id: тогда
+    # браузер показывает «OAuth client is not registered». Проверяем заранее и
+    # регистрируем публичного клиента сами (RFC 7591), не гоняя человека по кругу.
+    problem = await _client_problem(url)
+    if problem:
+        print(f"\nWalt не принимает клиента {store.client_id}: {problem}")
+        print("регистрирую нового клиента через Dynamic Client Registration…")
+        store.client_id = await register_client(meta, redirect_uri, CFG.oauth_scopes)
+        store.save()
+        print(f"клиент зарегистрирован: {store.client_id}")
+        print("этот client id нужен на bothost в WALT_CLIENT_ID вместо старого")
+        url = authorize_url(meta, store.client_id, redirect_uri, CFG.oauth_scopes,
+                            state, challenge)
+        again = await _client_problem(url)
+        if again:
+            print(f"и новый клиент не принят: {again}")
 
     print("\n1. Открой ссылку в браузере (можно на телефоне, где Telegram с Walt):")
     print(f"\n{url}\n")
