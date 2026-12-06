@@ -10,6 +10,13 @@ load_dotenv()
 
 # Публичный MCP-эндпоинт Walt (агентная торговля перпетуалами).
 DEFAULT_MCP_URL = "https://wallettg.net/bot-relay/public-api/mcp"
+# Токен-эндпоинт Walt (OAuth 2.1, публичный клиент, PKCE). В документации Walt
+# он же отдаётся discovery-документом; здесь как значение по умолчанию, чтобы
+# не делать лишний запрос при каждом обновлении токена.
+DEFAULT_TOKEN_URL = "https://wallettg.net/bot-relay/public-api/oauth/v1/token"
+
+# Пары по умолчанию: BTC + три, которые добавили.
+DEFAULT_SYMBOLS = "BTCUSDT,ZECUSDT,SOLUSDT,HYPEUSDT"
 
 
 def _f(name: str, default: float) -> float:
@@ -33,6 +40,31 @@ def _b(name: str, default: bool) -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
+def _first_env(*names: str) -> str:
+    """Первая непустая переменная из списка.
+
+    Walt в разных местах называет одну и ту же переменную по-разному, а хостинг
+    (bothost) показывает её в UI сокращённо: на практике приходит `WALT_CLIENT`,
+    а не `WALT_CLIENT_ID`. Читаем оба, иначе client_id оказывается пустым и
+    обмен refresh-токена падает.
+    """
+    for name in names:
+        raw = (os.getenv(name) or "").strip()
+        if raw:
+            return raw
+    return ""
+
+
+def parse_symbols(raw: str) -> list[str]:
+    """'btcusdt, zecusdt;solusdt' -> ['BTCUSDT', 'ZECUSDT', 'SOLUSDT'] без повторов."""
+    out: list[str] = []
+    for part in (raw or "").replace(";", ",").replace(" ", ",").split(","):
+        sym = part.strip().upper()
+        if sym and sym not in out:
+            out.append(sym)
+    return out
+
+
 @dataclass
 class Config:
     bot_token: str = os.getenv("BOT_TOKEN", "")
@@ -44,14 +76,17 @@ class Config:
     # Walt не принимает статический ключ: MCP закрыт OAuth 2.1 (PKCE S256,
     # публичный клиент, refresh_token). Вход делается один раз командой
     # `python -m walt_bot.walt_auth`, дальше бот живёт на refresh-токене.
-    oauth_client_id: str = os.getenv("WALT_CLIENT_ID", "")
+    # WALT_CLIENT — имя, которое реально приходит из переменных bothost.
+    oauth_client_id: str = _first_env("WALT_CLIENT_ID", "WALT_CLIENT", "WALT_CLIENTID")
     oauth_refresh_token: str = os.getenv("WALT_REFRESH_TOKEN", "")
     oauth_scopes: str = os.getenv("WALT_SCOPES", "perps.readonly perps.trade")
+    oauth_token_url: str = os.getenv("WALT_TOKEN_URL") or DEFAULT_TOKEN_URL
     auth_port: int = _i("WALT_AUTH_PORT", 8765)
     token_file: str = os.getenv("WALT_TOKEN_FILE", "")
 
     exchange: str = (os.getenv("MARKET_EXCHANGE") or "binance").lower()
     symbol: str = os.getenv("MARKET_SYMBOL", "BTCUSDT").upper()
+    symbols: list[str] = field(default_factory=list)
     timeframe: str = os.getenv("TIMEFRAME", "1h")
 
     level: float = _f("LEVEL", 0.0)
@@ -80,6 +115,11 @@ class Config:
     allowed_chat_ids: list[int] = field(default_factory=list)
 
     @property
+    def pairs(self) -> list[str]:
+        """Все пары, которые бот ведёт. Первая — «основная» (для /level без аргумента)."""
+        return self.symbols or [self.symbol]
+
+    @property
     def leverage(self) -> float:
         """Плечо ≤ 25 / стоп_%. И не выше жёсткого потолка."""
         if self.stop_pct <= 0:
@@ -96,10 +136,17 @@ class Config:
                 "доступа к Walt нет: пусто WALT_MCP_TOKEN и WALT_REFRESH_TOKEN — "
                 "сначала `python -m walt_bot.walt_auth`"
             )
+        if self.oauth_refresh_token and not self.oauth_client_id:
+            problems.append(
+                "WALT_REFRESH_TOKEN задан, а client id пуст — нужен WALT_CLIENT "
+                "(или WALT_CLIENT_ID): без него Walt не обменяет refresh-токен"
+            )
         if not self.allowed_chat_ids:
             problems.append(
                 "ALLOWED_CHAT_IDS пуст — бот ответит только своим chat id и не пустит дальше"
             )
+        if not self.pairs:
+            problems.append("список пар пуст: задай MARKET_SYMBOLS")
         if self.stop_pct < self.stop_pct_min:
             problems.append(f"STOP_PCT={self.stop_pct} меньше минимума {self.stop_pct_min}")
         if self.margin_risk_max > 0.25:
@@ -116,3 +163,10 @@ CFG = Config()
 _raw_chats = (os.getenv("ALLOWED_CHAT_IDS") or "").replace(" ", "")
 if _raw_chats:
     CFG.allowed_chat_ids = [int(x) for x in _raw_chats.split(",") if x.lstrip("-").isdigit()]
+
+# MARKET_SYMBOLS — список пар; MARKET_SYMBOL остаётся для совместимости (одна пара).
+CFG.symbols = parse_symbols(
+    os.getenv("MARKET_SYMBOLS") or os.getenv("MARKET_SYMBOL") or DEFAULT_SYMBOLS
+)
+if CFG.symbols:
+    CFG.symbol = CFG.symbols[0]

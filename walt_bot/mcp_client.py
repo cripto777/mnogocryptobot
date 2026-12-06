@@ -1,12 +1,15 @@
 """MCP-клиент к Walt.
 
-Официальная библиотека `mcp` умеет streamable HTTP. Мы не зашиваем имена
-инструментов: Walt может назвать их по-своему, поэтому broker.py ищет их по
-подстрокам, а /tools в боте показывает реальный список.
+Официальная библиотека `mcp` умеет streamable HTTP. Имена инструментов у Walt
+известны (см. broker.KNOWN), но если он их поменяет — broker ищет по подстрокам,
+а /tools в боте показывает реальный список.
 
 Авторизация: Walt принимает только OAuth-bearer. Токен берём из TokenStore,
 перед каждым вызовом проверяем срок и при истечении обновляем, а если сервер
 всё равно отказал — переподключаемся с новым токеном и повторяем вызов один раз.
+
+Ошибка подключения не теряется: она лежит в `last_error` и её показывает /tools,
+чтобы не гадать по общему «MCP не подключён».
 """
 from __future__ import annotations
 
@@ -30,6 +33,7 @@ class WaltMCP:
         self.url = url
         self.token = token
         self.tokens = tokens          # walt_auth.TokenStore (может быть None)
+        self.last_error: str | None = None
         self._stack: AsyncExitStack | None = None
         self._session = None
         self._tools: list[dict] = []
@@ -68,7 +72,9 @@ class WaltMCP:
                 await stack.aclose()
             except BaseException as ce:
                 close_err = ce
-            raise _readable(_find_http(close_err or e) or e) from None
+            err = _readable(_find_http(close_err or e) or e)
+            self.last_error = _explain(err)
+            raise err from None
 
         self._stack = stack
         self._session = session
@@ -77,6 +83,7 @@ class WaltMCP:
              "schema": getattr(t, "inputSchema", None)}
             for t in tools.tools
         ]
+        self.last_error = None
         log.info("Walt MCP: подключено, инструментов %d", len(self._tools))
 
     async def close(self):
@@ -103,9 +110,15 @@ class WaltMCP:
                 return t["name"]
         return None
 
+    def find_exact(self, name: str) -> str | None:
+        for t in self._tools:
+            if t["name"] == name:
+                return name
+        return None
+
     async def call(self, name: str, args: dict[str, Any] | None = None) -> Any:
         if not self._session:
-            raise MCPError("MCP не подключён")
+            raise MCPError(self.last_error or "MCP не подключён")
         await self._ensure_fresh()
         try:
             return await self._call_once(name, args)
@@ -173,8 +186,8 @@ def _readable(exc: BaseException) -> MCPError:
         code = e.response.status_code
         if code == 401:
             return MCPError(
-                "Walt отклонил токен (401). Нужен вход по OAuth: "
-                "`python -m walt_bot.walt_auth`, затем WALT_REFRESH_TOKEN в переменные"
+                "Walt отклонил токен (401): Authenticate with Walt. "
+                f"Токен-эндпоинт: {getattr(e.request, 'url', '')}"
             )
         if code == 403:
             return MCPError(
@@ -182,3 +195,14 @@ def _readable(exc: BaseException) -> MCPError:
             )
         return MCPError(f"Walt: HTTP {code} — {e.response.text[:200]}")
     return MCPError(f"{type(e).__name__}: {e}")
+
+
+def _explain(err: MCPError) -> str:
+    """Короткая подсказка рядом с настоящей ошибкой — что именно проверить."""
+    text = str(err)
+    if "401" in text or "Authenticate with Walt" in text:
+        return (text + "\n→ проверь /mcp: видны ли WALT_CLIENT и WALT_REFRESH_TOKEN "
+                       "и проходит ли обмен токена")
+    if "403" in text:
+        return text + "\n→ у агента нет прав на торговлю: выдай perps.trade в Walt и войди заново"
+    return text

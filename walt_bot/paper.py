@@ -129,12 +129,18 @@ class PaperLedger:
         })
 
     # ---------- проверка по свечам ----------
-    def update(self, candles: list[Candle]) -> list[str]:
-        """Закрывает те бумажные позиции, чей стоп или тейк уже был в свечах."""
+    def update(self, candles: list[Candle], symbol: str | None = None) -> list[str]:
+        """Закрывает те бумажные позиции, чей стоп или тейк уже был в свечах.
+
+        symbol — проверять только сделки этой пары: свечи одной монеты нельзя
+        прикладывать к позиции другой, иначе ZEC закроется по диапазону BTC.
+        """
         closed: list[str] = []
         moved: list[tuple[str, int]] = []
 
         for t in self.open_trades():
+            if symbol and t.get("symbol") != symbol:
+                continue
             window = int(t.get("from_ts") or 0)
             for c in candles:
                 if not c.closed or c.open_time < window:
@@ -204,8 +210,9 @@ class PaperLedger:
         lines = []
         for t in done[:limit]:
             when = time.strftime("%d.%m %H:%M", time.gmtime(t.get("ts", 0)))
-            lines.append(f"{when} {t['side'].upper()} {t['entry']:,.0f} → "
-                         f"{t['exit']:,.0f} {t['reason']}  {t['pnl']:+.2f}")
+            sym = t.get("symbol") or ""
+            lines.append(f"{when} {sym} {t['side'].upper()} {t['entry']:,.4f} → "
+                         f"{t['exit']:,.4f} {t['reason']}  {t['pnl']:+.2f}")
         return "\n".join(lines)
 
 

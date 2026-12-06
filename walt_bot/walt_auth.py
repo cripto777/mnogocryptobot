@@ -176,12 +176,16 @@ class TokenStore:
     """
 
     def __init__(self, path: Path | str | None = None, client_id: str = "",
-                 refresh_token: str = "", scopes: str = "", meta: dict | None = None):
+                 refresh_token: str = "", scopes: str = "", meta: dict | None = None,
+                 token_url: str | None = None):
         self.path = Path(path) if path else token_path()
         self.client_id = client_id
         self.refresh_token = refresh_token
         self.scopes = scopes
         self.meta = meta
+        # Токен-эндпоинт берём из настроек: Walt документирует его как постоянный,
+        # а discovery на каждом обновлении — лишний запрос и лишняя точка отказа.
+        self.token_url = token_url or CFG.oauth_token_url
         self.access_token = ""
         self.expires_at = 0.0
         self._lock = asyncio.Lock()
@@ -237,24 +241,29 @@ class TokenStore:
                 if self.access_token:
                     return self.access_token          # статический ключ, обновлять нечего
                 raise AuthError(
-                    "нет доступа к Walt — пройди один раз `python -m walt_bot.walt_auth` "
-                    "и положи WALT_REFRESH_TOKEN в переменные окружения"
+                    "нет доступа к Walt: пуст WALT_REFRESH_TOKEN — пройди один раз "
+                    "`python -m walt_bot.walt_auth` и положи токен в переменные окружения"
                 )
             await self._refresh()
             return self.access_token
 
     async def _refresh(self) -> None:
-        meta = await self._metadata()
+        if not self.client_id:
+            raise AuthError(
+                "client id пуст — Walt не обменяет refresh-токен без client_id. "
+                "Задай WALT_CLIENT (можно и WALT_CLIENT_ID): без него обмен всегда "
+                "отвечает invalid_client/invalid_grant."
+            )
         payload = {
             "grant_type": "refresh_token",
             "refresh_token": self.refresh_token,
             "client_id": self.client_id,
         }
         async with httpx.AsyncClient(timeout=30) as c:
-            r = await c.post(meta["token_endpoint"], data=payload,
+            r = await c.post(self.token_url, data=payload,
                              headers={"Accept": "application/json"})
         if r.status_code != 200:
-            raise AuthError(f"обновление токена Walt не прошло: HTTP {r.status_code} {r.text[:200]}")
+            raise AuthError(_token_error(r))
         self._apply(r.json())
         log.info("Walt: access-токен обновлён, живёт ещё %s c", int(self.expires_at - time.time()))
 
@@ -281,7 +290,57 @@ def build_store() -> TokenStore:
         client_id=CFG.oauth_client_id,
         refresh_token=CFG.oauth_refresh_token,
         scopes=CFG.oauth_scopes,
+        token_url=CFG.oauth_token_url,
     )
+
+
+def env_report() -> list[tuple[str, str]]:
+    """Что процесс реально видит в окружении.
+
+    Секреты показываем только длиной: по ним видно, доехала переменная или нет,
+    но само значение в логи и в чат не попадает. Client id секретом не является
+    (публичный клиент OAuth), поэтому его печатаем целиком — по нему сразу
+    видно, тот ли агент.
+    """
+
+    def show(name: str, secret: bool) -> str:
+        raw = (os.getenv(name) or "").strip()
+        if not raw:
+            return "НЕ виден"
+        return f"виден (длина {len(raw)})" if secret else f"виден: {raw}"
+
+    return [
+        ("WALT_CLIENT", show("WALT_CLIENT", False)),
+        ("WALT_CLIENT_ID", show("WALT_CLIENT_ID", False)),
+        ("WALT_REFRESH_TOKEN", show("WALT_REFRESH_TOKEN", True)),
+        ("WALT_MCP_TOKEN", show("WALT_MCP_TOKEN", True)),
+        ("WALT_MCP_URL", show("WALT_MCP_URL", False)),
+        ("WALT_TOKEN_FILE", show("WALT_TOKEN_FILE", False)),
+        ("ALLOWED_CHAT_IDS", show("ALLOWED_CHAT_IDS", False)),
+    ]
+
+
+def _token_error(r: httpx.Response) -> str:
+    """Настоящая причина отказа Walt вместо общего текста."""
+    code = desc = ""
+    try:
+        data = r.json()
+        code = str(data.get("error") or "")
+        desc = str(data.get("error_description") or "")
+    except ValueError:
+        pass
+    head = f"обмен refresh-токена Walt не прошёл: HTTP {r.status_code}"
+    if code or desc:
+        head += f" — {code}: {desc}".rstrip(": ")
+    else:
+        head += f" — {r.text[:300]}"
+    if code == "invalid_grant":
+        head += ("\n→ refresh-токен истёк или отозван (живёт 30 дней) либо client_id "
+                 "не тот, с которым его выдавали. Пройди вход заново: "
+                 "`python -m walt_bot.walt_auth`")
+    elif code == "invalid_client":
+        head += "\n→ Walt не знает такой client id: сверь WALT_CLIENT (WALT_CLIENT_ID)"
+    return head
 
 
 # ------------------------------------------------------------------ вход
